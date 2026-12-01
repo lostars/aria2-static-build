@@ -45,9 +45,9 @@ fi
 [[ $jobs =~ ^[1-9][0-9]*$ ]] || fail "JOBS must be a positive integer."
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-output="$root/agents_tmp/dist"
+output="$root/build/dist"
 mkdir -p "$output"
-work=$(mktemp -d "$root/agents_tmp/aria2.XXXXXXXX")
+work=$(mktemp -d "$root/build/aria2.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
 deps="$work/deps"
@@ -70,6 +70,22 @@ download_tar() {
   tar -xf "$archive" --strip-components=1 -C "$dest"
 }
 
+build_openssl() {
+  local target=$1
+  local openssl_version=3.5.9
+  download_tar "https://github.com/openssl/openssl/releases/download/openssl-$openssl_version/openssl-$openssl_version.tar.gz" \
+    openssl 603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a
+  (
+    cd openssl
+    # Build the legacy provider into libcrypto for aria2's startup.
+    perl ./Configure "$target" no-shared no-module no-tests \
+      --prefix="$deps" --libdir=lib --openssldir=/etc/ssl
+    make -j "$jobs" install_dev
+  )
+  mkdir -p "$package/licenses"
+  cp openssl/LICENSE.txt "$package/licenses/openssl.txt"
+}
+
 build_cmake_dependency() {
   local source=$1
   shift
@@ -83,10 +99,10 @@ build_cmake_dependency() {
 build_dependencies() {
   download_tar https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz zlib \
     02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584
-  build_cmake_dependency zlib -DZLIB_BUILD_SHARED=OFF -DZLIB_BUILD_TESTING=OFF
+  build_cmake_dependency zlib -DZLIB_BUILD_STATIC=ON -DZLIB_BUILD_SHARED=OFF -DZLIB_BUILD_TESTING=OFF
   if [[ $target_os == windows ]]; then
     # zlib's MinGW archive is libzs.a, but its pkg-config file uses -lz.
-    mv "$deps/lib/libzs.a" "$deps/lib/libz.a"
+    ln -s libzs.a "$deps/lib/libz.a"
   fi
 
   download_tar https://github.com/libexpat/libexpat/releases/download/R_2_11_0/expat-2.11.0.tar.gz expat \
@@ -107,7 +123,8 @@ build_dependencies() {
   download_tar https://libssh2.org/download/libssh2-1.11.1.tar.gz libssh2 \
     d9ec76cbe34db98eec3539fe2c899d26b0c837cb3eb466a56b0f109cabf658f7
   build_cmake_dependency libssh2 -DBUILD_SHARED_LIBS=OFF -DBUILD_STATIC_LIBS=ON \
-    -DBUILD_EXAMPLES=OFF -DBUILD_TESTING=OFF "${ssh_crypto[@]}"
+    -DBUILD_EXAMPLES=OFF -DBUILD_TESTING=OFF -DZLIB_ROOT="$deps" -DZLIB_USE_STATIC_LIBS=ON \
+    "${ssh_crypto[@]}"
   mkdir -p "$package/licenses"
   cp expat/COPYING "$package/licenses/expat.txt"
   cp zlib/LICENSE "$package/licenses/zlib.txt"
@@ -115,37 +132,42 @@ build_dependencies() {
   cp libssh2/COPYING "$package/licenses/libssh2.txt"
 }
 
-# Use the Homebrew formula's OpenSSL setup on Unix and upstream's WinTLS on Windows.
-configure_args=(--disable-nls --disable-shared --without-libxml2 --with-libexpat
+# Keep the third-party libraries in a private prefix for this target.
+configure_args=(--enable-static --disable-shared --enable-bittorrent --enable-metalink
+  --disable-nls --without-libuv --without-libxml2 --with-libexpat
   --with-libcares --with-libz --with-sqlite3 --with-libssh2 --without-gnutls
   --without-libgmp --without-libnettle --without-libgcrypt --without-appletls)
-strip_tool=strip
+strip_tool='strip'
 exe=aria2c
 extension=tar.gz
-unset PKG_CONFIG_PATH PKG_CONFIG_LIBDIR
+unset PKG_CONFIG_PATH
+export PKG_CONFIG_LIBDIR="$deps/lib/pkgconfig"
 export PKG_CONFIG=pkg-config
 export CXXFLAGS="-O2 -std=c++17"
 
 case "$target_os" in
   linux)
-    configure_args+=(ARIA2_STATIC=yes --without-wintls --with-openssl
-      --with-ca-bundle=/etc/ssl/certs/ca-certificates.crt)
+    export CC=gcc CXX=g++ AR=ar
+    build_openssl "linux-$cpu"
+    cmake_platform=()
+    ssh_crypto=(-DCRYPTO_BACKEND=OpenSSL -DOPENSSL_USE_STATIC_LIBS=ON -DOPENSSL_ROOT_DIR="$deps")
+    configure_args+=(ARIA2_STATIC=yes --without-wintls --with-openssl)
     ;;
   macos)
-    openssl_prefix=$(brew --prefix openssl@3)
     export CC=clang CXX=clang++ AR=ar
     export MACOSX_DEPLOYMENT_TARGET=15.0
-    cmake_platform=(-DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET")
-    ssh_crypto=(-DCRYPTO_BACKEND=OpenSSL -DOPENSSL_USE_STATIC_LIBS=ON -DOPENSSL_ROOT_DIR="$openssl_prefix")
-    build_dependencies
+    SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
+    export SDKROOT
+    build_openssl "darwin64-$cpu"
+    cmake_platform=(-DCMAKE_OSX_ARCHITECTURES="$cpu"
+      -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET")
+    ssh_crypto=(-DCRYPTO_BACKEND=OpenSSL -DOPENSSL_USE_STATIC_LIBS=ON -DOPENSSL_ROOT_DIR="$deps")
+    # Only request static libraries from pkg-config so clang can still link libSystem.
     export PKG_CONFIG="pkg-config --static"
-    export OPENSSL_CFLAGS="-I$openssl_prefix/include"
-    export OPENSSL_LIBS="$openssl_prefix/lib/libssl.a $openssl_prefix/lib/libcrypto.a"
-    export LIBSSH2_CFLAGS="-I$deps/include"
-    export LIBSSH2_LIBS="$deps/lib/libssh2.a $openssl_prefix/lib/libcrypto.a"
-    export LIBS="-framework Security -framework CoreFoundation"
-    cp "$openssl_prefix/LICENSE.txt" "$package/licenses/openssl.txt"
-    configure_args+=(--without-wintls --with-openssl --with-ca-bundle=/etc/ssl/cert.pem)
+    export LDFLAGS="-Wl,-dead_strip ${LDFLAGS:-}"
+    # aria2 uses SecRandomCopyBytes on macOS regardless of its TLS backend.
+    export LIBS="-framework Security ${LIBS:-}"
+    configure_args+=(--without-wintls --with-openssl)
     ;;
   windows)
     toolchain=llvm-mingw-20261117-ucrt-ubuntu-22.04-x86_64.tar.xz
@@ -159,7 +181,6 @@ case "$target_os" in
     cmake_platform=(-DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR="$cpu"
       -DCMAKE_C_COMPILER="$CC" -DCMAKE_RC_COMPILER="$triple-windres")
     ssh_crypto=(-DCRYPTO_BACKEND=WinCNG -DENABLE_ECDSA_WINCNG=ON)
-    build_dependencies
     configure_args+=(ARIA2_STATIC=yes --with-wintls --without-openssl --host="$triple")
     strip_tool=llvm-strip
     exe=aria2c.exe
@@ -167,10 +188,8 @@ case "$target_os" in
     ;;
 esac
 
-if [[ $target_os != linux ]]; then
-  export PKG_CONFIG_LIBDIR="$deps/lib/pkgconfig"
-  export SQLITE3_CFLAGS="-I$deps/include" SQLITE3_LIBS="$deps/lib/libsqlite3.a"
-fi
+build_dependencies
+export SQLITE3_CFLAGS="-I$deps/include" SQLITE3_LIBS="$deps/lib/libsqlite3.a"
 
 source_sha256=
 if [[ $version == 1.37.0 ]]; then
@@ -180,6 +199,19 @@ download_tar "https://github.com/aria2/aria2/releases/download/release-$version/
   aria2 "$source_sha256"
 cd aria2
 if [[ $target_os == windows ]]; then
+  if [[ $version == 1.37.0 ]]; then
+    # Current libc++ no longer exposes these iterator declarations through other headers.
+    iterator_uses='std::(advance|back_inserter|distance|front_inserter|inserter|istream_iterator|iterator_traits|make_move_iterator|move_iterator|next|ostream_iterator|prev|reverse_iterator)\b'
+    for source in src/*.{cc,h}; do
+      if grep -Eq "$iterator_uses" "$source" && ! grep -Eq '^#[[:space:]]*include <iterator>' "$source"; then
+        sed -i '/^\/\* copyright --> \*\/$/a #include <iterator>' "$source"
+      fi
+    done
+    # The MinGW compatibility headers must preserve SIZE_MAX for libc++.
+    sed -i '/^#  undef SIZE_MAX$/d' src/{gai_strerror,getaddrinfo,gettimeofday}.h
+    # Winsock 2 provides the socket APIs needed on both Windows architectures.
+    sed -i 's/ -lwsock32 / /' configure
+  fi
   configure_args+=(--build="$(./config.guess)")
 fi
 if ! ./configure "${configure_args[@]}"; then
@@ -227,7 +259,10 @@ case "$target_os" in
 esac
 
 if [[ $target_os != windows ]]; then
-  version_info=$("$binary" --version)
+  mkdir "$work/empty-openssl-modules"
+  if ! version_info=$(OPENSSL_CONF=/dev/null OPENSSL_MODULES="$work/empty-openssl-modules" "$binary" --version); then
+    fail "aria2c failed to start without external OpenSSL modules."
+  fi
   printf '%s\n' "$version_info"
   [[ ${version_info%%$'\n'*} == "aria2 version $version" ]] || fail "Unexpected aria2 version."
 fi

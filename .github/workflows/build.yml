@@ -63,9 +63,7 @@ jobs:
           sudo mount --bind /dev "$rootfs/dev"
           sudo mount -t proc proc "$rootfs/proc"
           sudo chroot "$rootfs" /sbin/apk add --no-cache \
-            bash binutils build-base ca-certificates curl pkgconf xz \
-            openssl-dev openssl-libs-static c-ares-dev expat-dev expat-static \
-            sqlite-dev sqlite-static libssh2-dev libssh2-static zlib-dev zlib-static
+            bash binutils build-base ca-certificates cmake curl linux-headers perl pkgconf xz
 
           uid=$(id -u)
           gid=$(id -g)
@@ -76,7 +74,7 @@ jobs:
           install -m 644 "$rootfs/work/build/dist/aria2-$VERSION-linux-$TARGET_ARCH.tar.gz" build/dist/
       - name: Install macOS build dependencies
         if: matrix.os == 'macos'
-        run: brew install cmake pkgconf openssl@3
+        run: brew install cmake pkgconf
       - name: Build macOS or cross-compile Windows
         if: matrix.os != 'linux'
         run: bash scripts/build.sh "$VERSION" "$TARGET_OS" "$TARGET_ARCH"
@@ -105,19 +103,27 @@ jobs:
         with:
           name: aria2-${{ inputs.version }}-windows-${{ matrix.arch }}
           path: build
-      - name: Check executable
+      - name: Check version and HTTPS download
         shell: pwsh
         env:
           VERSION: ${{ inputs.version }}
           TARGET_ARCH: ${{ matrix.arch }}
         run: |
-          $archive = "build/aria2-$env:VERSION-windows-$env:TARGET_ARCH.zip"
+          $archive = "build/aria2-${env:VERSION}-windows-${env:TARGET_ARCH}.zip"
           Expand-Archive -LiteralPath $archive -DestinationPath build/extracted
-          $versionInfo = & ./build/extracted/bin/aria2c.exe --version
+          $aria2 = './build/extracted/bin/aria2c.exe'
+          $versionInfo = @(& $aria2 --version)
           if ($LASTEXITCODE -ne 0 -or $versionInfo[0] -ne "aria2 version $env:VERSION") {
             throw "aria2c failed or returned an unexpected version."
           }
           $versionInfo
+
+          $source = "https://github.com/aria2/aria2/releases/download/release-${env:VERSION}/aria2-${env:VERSION}.tar.xz"
+          & $aria2 --no-conf --connect-timeout=15 --timeout=30 --max-tries=3 --retry-wait=2 `
+            --dir=build --out=aria2-source.tar.xz $source
+          if ($LASTEXITCODE -ne 0) {
+            throw "aria2c failed to download the upstream source over HTTPS."
+          }
 
   release:
     name: Publish GitHub Release
