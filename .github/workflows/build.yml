@@ -1,0 +1,167 @@
+name: Build and publish aria2
+run-name: Build and publish aria2 ${{ inputs.version }}
+
+'on':
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Upstream aria2 version
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.os }}-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: linux, arch: x64, runner: ubuntu-24.04}
+          - {os: linux, arch: arm64, runner: ubuntu-24.04-arm}
+          - {os: macos, arch: x64, runner: macos-15-intel}
+          - {os: macos, arch: arm64, runner: macos-15}
+          - {os: windows, arch: x64, runner: ubuntu-24.04}
+          - {os: windows, arch: arm64, runner: ubuntu-24.04}
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ inputs.version }}
+      TARGET_OS: ${{ matrix.os }}
+      TARGET_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build in Alpine chroot
+        if: matrix.os == 'linux'
+        run: |
+          mkdir -p build/dist
+          work=$(mktemp -d "$PWD/build/alpine.XXXXXXXX")
+          rootfs="$work/rootfs"
+          cleanup() {
+            if mountpoint -q "$rootfs/proc"; then sudo umount "$rootfs/proc" || return; fi
+            if mountpoint -q "$rootfs/dev"; then sudo umount "$rootfs/dev" || return; fi
+            sudo rm -rf -- "$work"
+          }
+          trap cleanup EXIT
+
+          cpu=$(uname -m)
+          archive="alpine-minirootfs-3.23.8-$cpu.tar.gz"
+          url="https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/$cpu/$archive"
+          curl -fsSL --retry 3 -o "$work/$archive" "$url"
+          curl -fsSL --retry 3 -o "$work/$archive.sha256" "$url.sha256"
+          (cd "$work" && sha256sum -c "$archive.sha256")
+          mkdir "$rootfs"
+          sudo tar -xzf "$work/$archive" -C "$rootfs"
+          sudo cp -L /etc/resolv.conf "$rootfs/etc/resolv.conf"
+          sudo mount --bind /dev "$rootfs/dev"
+          sudo mount -t proc proc "$rootfs/proc"
+          sudo chroot "$rootfs" /sbin/apk add --no-cache \
+            bash binutils build-base ca-certificates curl pkgconf xz \
+            openssl-dev openssl-libs-static c-ares-dev expat-dev expat-static \
+            sqlite-dev sqlite-static libssh2-dev libssh2-static zlib-dev zlib-static
+
+          uid=$(id -u)
+          gid=$(id -g)
+          sudo install -d -o "$uid" -g "$gid" "$rootfs/work" "$rootfs/work/scripts"
+          install -m 755 scripts/build.sh "$rootfs/work/scripts/build.sh"
+          sudo chroot --userspec="$uid:$gid" "$rootfs" /usr/bin/env -i \
+            HOME=/work PATH=/usr/bin:/bin /bin/bash /work/scripts/build.sh "$VERSION" linux "$TARGET_ARCH"
+          install -m 644 "$rootfs/work/build/dist/aria2-$VERSION-linux-$TARGET_ARCH.tar.gz" build/dist/
+      - name: Install macOS build dependencies
+        if: matrix.os == 'macos'
+        run: brew install cmake pkgconf openssl@3
+      - name: Build macOS or cross-compile Windows
+        if: matrix.os != 'linux'
+        run: bash scripts/build.sh "$VERSION" "$TARGET_OS" "$TARGET_ARCH"
+      - name: Upload archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: aria2-${{ inputs.version }}-${{ matrix.os }}-${{ matrix.arch }}
+          path: build/dist/aria2-${{ inputs.version }}-${{ matrix.os }}-${{ matrix.arch }}.*
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+
+  smoke-windows:
+    name: Run Windows ${{ matrix.arch }} executable
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x64, runner: windows-2025}
+          - {arch: arm64, runner: windows-11-arm}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: aria2-${{ inputs.version }}-windows-${{ matrix.arch }}
+          path: build
+      - name: Check executable
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          $archive = "build/aria2-$env:VERSION-windows-$env:TARGET_ARCH.zip"
+          Expand-Archive -LiteralPath $archive -DestinationPath build/extracted
+          $versionInfo = & ./build/extracted/bin/aria2c.exe --version
+          if ($LASTEXITCODE -ne 0 -or $versionInfo[0] -ne "aria2 version $env:VERSION") {
+            throw "aria2c failed or returned an unexpected version."
+          }
+          $versionInfo
+
+  release:
+    name: Publish GitHub Release
+    needs: [build, smoke-windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-aria2-${{ inputs.version }}
+      queue: max
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: aria2-${{ inputs.version }}-*
+          path: build/release
+          merge-multiple: true
+      - name: Publish the six build archives
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          assets=()
+          for platform in linux-x64 linux-arm64 macos-x64 macos-arm64 windows-x64 windows-arm64; do
+            extension=tar.gz
+            [[ $platform != windows-* ]] || extension=zip
+            asset="build/release/aria2-$VERSION-$platform.$extension"
+            [[ -s $asset ]] || { echo "Missing archive: $asset" >&2; exit 1; }
+            assets+=("$asset")
+          done
+
+          tag="v$VERSION"
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag")
+          if jq -e --arg ref "refs/tags/$tag" 'any(.[]; .ref == $ref)' <<< "$refs" > /dev/null; then
+            tag="$tag+build.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
+          fi
+          if jq -e --arg ref "refs/tags/$tag" 'any(.[]; .ref == $ref)' <<< "$refs" > /dev/null; then
+            echo "Tag already exists: $tag" >&2
+            exit 1
+          fi
+
+          published_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+          notes=$(printf 'Published at (UTC): %s\n\nBuilt from [aria2 %s](https://github.com/aria2/aria2/releases/tag/release-%s) in [Actions run %s](%s/%s/actions/runs/%s).\n' \
+            "$published_at" "$VERSION" "$VERSION" "$GITHUB_RUN_ID" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")
+          gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "aria2 ${tag#v}" --notes "$notes"
